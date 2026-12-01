@@ -104,8 +104,9 @@ cd tesla-display && git pull && ./scripts/build-app.sh --install
 3. **Quit แล้วเปิดแอปใหม่** — macOS ใช้สิทธิ์ใหม่หลังเปิดแอปใหม่เท่านั้น
 4. โหมด Direct Wi-Fi: ครั้งแรก macOS อาจถามให้ _mediamtx_ รับการเชื่อมต่อขาเข้า → **Allow** (ภาพ UDP จากรถ)
 
-> build แอปใหม่ทุกครั้ง macOS จะมองเป็นแอปใหม่ (ad-hoc signature) — ถ้าส่งภาพไม่ได้หลัง build
-> ให้ลบ _Tesla Display_ ออกจากรายการสิทธิ์ทั้งสองด้วยปุ่ม **−** แล้วเพิ่มใหม่ด้วย **+**
+> build แอปใหม่ทุกครั้ง macOS จะมองเป็นแอปใหม่ (ad-hoc signature) — สิทธิ์เดิมใช้ไม่ได้
+> กด Start แล้วแอปจะขึ้นการ์ด **Permissions needed**: กด **Reset & Open Settings** → เปิดสวิตช์ _Tesla Display_
+> ใน Screen & System Audio Recording และ Accessibility → กด **Restart App** → กด Start
 
 **แต่ง UI ใน Xcode (Preview):** เปิด `app/TeslaDisplay.xcodeproj` → เปิดไฟล์ `TeslaDisplay.swift` → Editor → Canvas (⌥⌘↩)
 จะเห็นหน้าต่างแอปสดข้างโค้ด — โปรเจกต์นี้มีไว้ดู/แต่ง UI เท่านั้น (ปุ่ม Start ไม่ทำงานจริงใน Preview)

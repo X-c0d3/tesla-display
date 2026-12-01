@@ -2,6 +2,7 @@
 // และรับ touch/keyboard จาก Tesla (mac-input-agent)
 // build: ./scripts/build-app.sh
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import SwiftUI
 
@@ -58,6 +59,16 @@ func encoderTuning(_ priority: String) -> (preset: String, bufDivisor: Int) {
     }
 }
 
+// ปิด process: SIGTERM ก่อน ถ้า 2 วินาทียังไม่ออกค่อย SIGKILL
+func forceTerminate(_ p: Process) {
+    guard p.isRunning else { return }
+    p.terminate()
+    let pid = p.processIdentifier
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+        if p.isRunning { kill(pid, SIGKILL) }
+    }
+}
+
 @MainActor
 final class Controller: ObservableObject {
     static let shared = Controller()
@@ -65,6 +76,7 @@ final class Controller: ObservableObject {
     @Published var displays: [DisplayInfo] = listDisplays()
     @Published var running = false
     @Published var status = "Stopped"
+    @Published var needsPermission = false // ขาดสิทธิ์ Screen Recording / Accessibility -> แสดงการ์ดบอกวิธีแก้
     @Published var log: [String] = []
     @Published var startedAt: Date? // เวลาที่กด Start (ไว้แสดงเวลาที่รันไปแล้ว)
     @Published var teslaScreen: String? // ขนาดจอที่ Tesla รายงานมา เช่น "1920x1200 @1x"
@@ -105,6 +117,8 @@ final class Controller: ObservableObject {
                 return
             }
         }
+        // build ใหม่ = ลายเซ็นใหม่ -> สิทธิ์เดิมใช้ไม่ได้ (รายการใน System Settings ยังเปิดอยู่แต่ไม่ตรงกับแอปนี้)
+        needsPermission = !CGPreflightScreenCaptureAccess() || (s.control && !AXIsProcessTrusted())
         running = true
         startedAt = Date()
         guard s.extend else { return launch(s, ffmpegPath: ffmpegPath) }
@@ -228,7 +242,7 @@ final class Controller: ObservableObject {
         teslaScreen = nil
         sendStats = nil
         settings = nil
-        for p in [capture, ffmpeg, agent, localServer] where p?.isRunning == true { p?.terminate() }
+        for p in [capture, ffmpeg, agent, localServer] { if let p { forceTerminate(p) } }
         localServer = nil
         capture = nil
         ffmpeg = nil
@@ -251,7 +265,7 @@ final class Controller: ObservableObject {
         var audioMap: [String] = []
         if s.audio, let fifo = makeAudioFIFO() {
             cap.arguments!.append(fifo)
-            audioArgs = ["-f", "f32le", "-ar", "48000", "-ac", "2", "-thread_queue_size", "1024", "-i", fifo]
+            audioArgs = ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", fifo]
             audioMap = ["-map", "0:v", "-map", "1:a", "-c:a", "libopus", "-b:a", "128k", "-ar", "48000"]
         }
 
@@ -262,7 +276,8 @@ final class Controller: ObservableObject {
             "-hide_banner", "-loglevel", "warning",
             "-nostats", "-progress", "pipe:1", "-stats_period", "1",
             "-f", "rawvideo", "-pix_fmt", "nv12", "-color_range", "tv", "-video_size", "\(w)x\(h)", "-framerate", "\(s.fps)",
-            "-thread_queue_size", "64", "-i", "-",
+            // ห้ามใส่ -thread_queue_size ฝั่ง input: ffmpeg 9 รับเฉพาะฝั่ง muxer แล้ว (ใส่แล้ว ffmpeg ไม่ยอมเริ่ม)
+            "-i", "-",
         ] + audioArgs + audioMap + [
             // libx264 zerolatency: POC type 2 (ไม่มีการสลับลำดับเฟรม) — h264_videotoolbox ใช้ POC type 0
             // ซึ่งพอมี packet loss แล้ว mediamtx เข้าใจผิดว่ามี B-frames แล้วตัดคนดู
@@ -284,7 +299,7 @@ final class Controller: ObservableObject {
             Task { @MainActor in self?.publishExited(code: p.terminationStatus) }
         }
         cap.terminationHandler = { p in
-            if ff.isRunning { ff.terminate() }
+            if ff.isRunning { forceTerminate(ff) }
         }
 
         do {
@@ -292,6 +307,9 @@ final class Controller: ObservableObject {
             try ff.run()
             capture = cap
             ffmpeg = ff
+            // capture ตายไปก่อน ffmpeg เริ่ม (เช่นไม่มีสิทธิ์ Screen Recording) -> terminationHandler ข้างบนไม่ได้ปิด ffmpeg
+            // แล้ว ffmpeg จะค้างรอเปิด FIFO เสียงตลอดไป (แอปขึ้น Live แต่ไม่มีภาพ, server ตอบ WHEP 404)
+            if !cap.isRunning { forceTerminate(ff) }
             let route: String = s.local ? " (direct)" : ""
             let name: String = displays.first { $0.index == s.display }?.name ?? "display \(s.display)"
             status = "Live\(route): \(name) \(w)x\(h)"
@@ -347,11 +365,42 @@ final class Controller: ObservableObject {
             // ไม่มีสิทธิ์จับภาพ -> ลองใหม่ก็ไม่ผ่าน และ macOS จะเด้งถามซ้ำ จึงหยุดเลย
             if self.permissionDenied {
                 self.stop()
-                self.status = "No Screen Recording permission: allow Tesla Display, then quit and reopen the app"
+                self.status = "No Screen Recording permission — follow the steps above"
+                self.needsPermission = true
                 return
             }
             self.startPublish(s, ffmpegPath: ffmpegPath)
         }
+    }
+
+    // ล้างสิทธิ์เก่าของแอปนี้ (ที่ผูกกับลายเซ็นของ build ก่อน) แล้วขอใหม่ + เปิด System Settings ให้
+    func fixPermissions() {
+        let id = Bundle.main.bundleIdentifier ?? "local.tesla-screenshare"
+        for service in ["ScreenCapture", "Accessibility"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            p.arguments = ["reset", service, id]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+        }
+        // ขอสิทธิ์ใหม่ -> macOS เพิ่ม Tesla Display กลับเข้ารายการ (ปิดอยู่) ให้ผู้ใช้เปิดสวิตช์
+        _ = CGRequestScreenCaptureAccess()
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        append("app: permissions reset — turn on Tesla Display in Screen & System Audio Recording and Accessibility")
+    }
+
+    // macOS ใช้สิทธิ์ใหม่หลังเปิดแอปใหม่เท่านั้น -> ปิดแล้วเปิดตัวเองใหม่
+    func relaunch() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
+        try? p.run()
+        NSApp.terminate(nil)
     }
 
     // กุญแจลับประจำเครื่อง (สร้างครั้งเดียว) — pair server ผูกห้องกับกุญแจนี้
@@ -474,6 +523,9 @@ final class Controller: ObservableObject {
                 for line in text.split(whereSeparator: \.isNewline) {
                     if tag == "capture", line.contains("cannot access screen") || line.contains("declined TCC") {
                         self?.permissionDenied = true
+                    }
+                    if tag == "input", line.contains("No Accessibility permission") {
+                        self?.needsPermission = true
                     }
                     if tag == "input", line.hasPrefix("PIN in use") {
                         self?.status = "PIN in use on another Mac — Stop, generate a new PIN, Start"
@@ -775,6 +827,7 @@ struct ContentView: View {
             .locked(c.running)
 
             if local { teslaURLs }
+            if c.needsPermission { permissionCard }
         }
         .padding(.horizontal, 20)
         .padding(.top, 2)
@@ -1046,6 +1099,23 @@ struct ContentView: View {
                 var f = window.frame
                 f.size.width = max(460, f.width - Self.logWidth)
                 window.setFrame(f, display: true)
+            }
+        }
+    }
+
+    // ขั้นตอนแก้สิทธิ์ (เจอบ่อยหลัง build ใหม่ทุกครั้ง)
+    private var permissionCard: some View {
+        Card(title: "Permissions needed", icon: "lock.shield") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("macOS treats every new build as a new app, so Screen Recording and Accessibility must be allowed again.")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                Text("1. Click Reset & Open Settings\n2. Turn on Tesla Display in Screen & System Audio Recording and in Accessibility\n3. Click Restart App, then press Start")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button { c.fixPermissions() } label: { Label("Reset & Open Settings", systemImage: "gearshape") }
+                    Button { c.stop(); c.relaunch() } label: { Label("Restart App", systemImage: "arrow.clockwise") }
+                }
+                .padding(.top, 2)
             }
         }
     }
